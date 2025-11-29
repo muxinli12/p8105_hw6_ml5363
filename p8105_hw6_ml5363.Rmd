@@ -1,0 +1,219 @@
+---
+title: "p8105_hw6_ml5363"
+author: "Muxin Li"
+date: "2025-11-19"
+output: github_document
+---
+
+```{r}
+library(tidyverse)
+library(modelr)
+library(mgcv)
+```
+
+### Problem 1
+```{r}
+url = "https://raw.githubusercontent.com/washingtonpost/data-homicides/refs/heads/master/homicide-data.csv"
+homicides=read_csv(url)
+homicides_city=
+  homicides|>
+  mutate(city_state=paste(city,state,sep = ","))|>
+  mutate(solve_or_not=ifelse(disposition=="Closed by arrest",1,0))|>
+  filter(city_state!="Dallas,TX")|>
+  filter(city_state!="Phoenix,AZ")|>
+  filter(city_state!="Kansas City,MO")|>
+  filter(city_state!="Tulsa,AL")|>
+  filter(victim_race %in% c("White", "Black"))|>
+  mutate(victim_age=as.numeric(victim_age))
+```
+
+```{r}
+fit_logistic =
+  homicides_city|>
+  filter(city_state=="Baltimore,MD")|>
+  glm(solve_or_not~victim_race+victim_sex+victim_age,data = _, family = binomial())
+
+fit_logistic
+
+fit_logistic |> 
+  broom::tidy(conf.int = TRUE) |>
+  mutate(OR = exp(estimate),
+         conf.low = exp(conf.low),
+         conf.high = exp(conf.high)) |>
+  select(term, OR, conf.low, conf.high) |> 
+  knitr::kable(digits = 3)
+```
+The adjusted odds ratio for solving homicides involving male victims compared to female victims in Baltimore, MD is approximately 0.426 (95% CI: 0.324–0.558).This means that, holding victim age and race constant, homicides involving male victims are less likely to be solved than those involving female victims.
+
+```{r}
+result_city=
+  homicides_city|>
+  group_by(city_state)|>
+  nest()|>
+  mutate(
+    fit=map(data,\(df)glm(solve_or_not~victim_race+victim_sex+victim_age,data = df, family = binomial())))|>
+  mutate(
+    tidy_fit=map(fit,\(df)broom::tidy(df,conf.int = TRUE)))|>
+  unnest(tidy_fit)|>
+  filter(term=="victim_sexMale")|>
+  mutate(OR = exp(estimate),
+         conf.low = exp(conf.low),
+         conf.high = exp(conf.high)) |>
+  select(city_state,OR, conf.low, conf.high)
+
+result_city
+
+```
+
+```{r}
+result_city|>
+  ggplot(aes(y = reorder(city_state, OR), x = OR,colour = "red")) +
+  geom_point() +
+  geom_errorbar(aes(xmin = conf.low, xmax = conf.high),colour="blue", width = 0.1,alpha=0.5) +
+  labs(
+    x = "City",
+    y = "Adjusted Odds Ratio (Male vs Female)",
+    title = "Estimated ORs and 95% CIs for Solving Homicides by City"
+  ) +
+  theme_minimal()
+```
+In most cities, the adjusted odds ratios for solving homicides involving male victims are below 1, indicating that such cases are less likely to be solved compared with those involving female victims. However, the width of the confidence intervals suggests substantial variability and possible sample size limitations across cities.
+
+
+### Problem 2
+```{r}
+library(p8105.datasets)
+data("weather_df")
+set.seed(1)
+```
+
+```{r}
+boot_sample = function(df) {
+  sample_frac(df, replace = TRUE)
+}
+
+boot_straps = 
+  tibble(strap_number = 1:5000) |> 
+  mutate(
+    strap_sample = map(strap_number, \(i) boot_sample(df = weather_df))
+  )
+
+bootstrap_result1 = 
+  boot_straps |> 
+  mutate(
+    models = map(strap_sample, \(df) lm(tmax ~ tmin+prcp, data = df) ),
+    result1 = map(models, broom::tidy))|> 
+  select(-strap_sample, -models) |> 
+  unnest(result1) |>
+  select(strap_number, term, estimate)|>
+  pivot_wider(
+    names_from = term,
+    values_from = estimate
+  )|>
+  mutate(beta_ratio=tmin/prcp)
+
+bootstrap_result1|>
+  summarize(
+    ci_lower = quantile(beta_ratio, 0.025), 
+    ci_upper = quantile(beta_ratio, 0.975))
+
+bootstrap_result1|>
+  ggplot(aes(x = beta_ratio)) +
+  geom_histogram(bins = 50, fill = "blue", color = "white") +
+  labs(title = "Bootstrap distribution of β1 / β2", x = "β1 / β2")
+
+bootstrap_result2 = 
+  boot_straps |> 
+  mutate(
+    models = map(strap_sample, \(df) lm(tmax ~ tmin+prcp, data = df) ),
+    result2 = map(models, broom::glance)) |> 
+  select(-strap_sample, -models) |> 
+  unnest(result2) |>
+  select(strap_number, r.squared)
+
+bootstrap_result2|>
+  summarize(
+    ci_lower = quantile(r.squared, 0.025), 
+    ci_upper = quantile(r.squared, 0.975))
+
+bootstrap_result2|>
+  ggplot(aes(x = r.squared)) +
+  geom_histogram(bins = 50, fill = "orange", color = "white") +
+  labs(title = "Bootstrap distribution of R²", x = "R²")
+```
+The bootstrap distribution of β₁/β₂ is left-skewed and centered around −200, with most estimates between −280 and −120. This indicates a consistently negative relationship between the effects of tmin and prcp on tmax.
+
+The bootstrap distribution of R² is narrow and symmetric, centered near 0.94. This shows that the regression model fits the data very well, explaining about 94% of the variability in tmax with little variation across bootstrap samples.
+
+### Problem 3
+Race is strongly associated with birthweight, and racial groups may differ in underlying characteristics, I restricted the analysis to White mothers to reduce confounding and simplify interpretation.
+
+I proposed a regression model using maternal characteristics—mother's height, age, and delivery weight—as predictors of birthweight. These variables represent the mother's physical condition during pregnancy and are commonly believed to influence fetal growth.
+```{r}
+birthweight=read_csv("birthweight.csv")
+birthweight=
+  birthweight|>
+  janitor::clean_names()|>
+  select(bwt,mheight,momage,mrace,delwt,blength, gaweeks,bhead, babysex)|>
+  mutate(
+    mrace = factor(mrace,
+      levels = c(1, 2, 3, 4, 8),
+      labels = c("White", "Black", "Asian", "PuertoRican", "Other")
+    ))|>
+  drop_na()
+
+birth_white=
+  birthweight|>
+  filter(mrace=="White")
+
+lm_model=lm(bwt~mheight+momage+delwt,data=birth_white)
+summary(lm_model)
+```
+
+estimate of all the three are less than 0.05, all three predictors were statistically significant.
+
+```{r}
+birth_white|>
+  add_predictions(lm_model) |>
+  add_residuals(lm_model) |>
+  ggplot(aes(x = pred, y = resid)) +
+  geom_point(alpha = 0.5) +
+  geom_hline(yintercept = 0, color = "red", linetype = "dashed") +
+  labs(
+    title = "Residuals vs Fitted for Birthweight Model",
+    x = "Predicted birthweight",
+    y = "Residuals"
+  ) +
+  theme_minimal()
+```
+
+The residual plot shows no clear pattern or heteroscedasticity.
+Residuals are centered around zero, suggesting that the model’s linearity assumption is appropriate.
+
+```{r}
+cv_df = crossv_mc(birth_white, n = 100)
+
+cv_results = cv_df |>
+  mutate(
+    model_1 = map(train, \(df) lm(bwt ~ blength + gaweeks, data =df)),
+    model_2 = map(train, \(df) lm(bwt ~ bhead+blength+babysex+bhead * blength * babysex, data = df)),
+    lm_model = map(train, \(df) lm(bwt ~ momage + mheight + delwt, data = df)),
+    rmse_1 = map2_dbl(model_1,test, \(mod, df) rmse(model = mod, data = df)),
+    rmse_2 = map2_dbl(model_2,test, \(mod, df) rmse(model = mod, data = df)),
+    rmse_lm = map2_dbl(lm_model,test, \(mod, df) rmse(model = mod, data = df))
+  )
+
+cv_results
+
+cv_results |> 
+  select(starts_with("rmse")) |> 
+  pivot_longer(
+    everything(),
+    names_to = "model", 
+    values_to = "rmse",
+    names_prefix = "rmse_") |> 
+  mutate(model = fct_inorder(model)) |> 
+  ggplot(aes(x = model, y = rmse)) + geom_violin()
+```
+
+Maternal characteristics(like mother age at delivery,height,weight) are associated with birthweight, but they are less precise predictors than direct infant measures such as head circumference, length, and gestational age.
